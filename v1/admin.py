@@ -264,14 +264,26 @@
 
 
 from django.contrib import admin
-from v1.models.material_models import Category, Brand, Materials, Enquiry, SubCategory, User,Country
+from v1.models.material_models import (
+    Brand, Category, Country, Enquiry, InvoiceUpload, Materials, SoldStock, SubCategory, User,
+)
+from django.core.exceptions import PermissionDenied
+from django.db import transaction
+from django.db.models import F
+from django.db.models.functions import Coalesce
+from django.middleware.csrf import get_token
 from django.utils.html import format_html, mark_safe
+from django.utils import timezone
 from django.shortcuts import redirect
 from django.urls import path
 from django.contrib import messages
 import pandas as pd
 import io
+import logging
 from v1.rag.ingest import sync_materials_index
+from v1.services.sold_invoice import parse_sold_invoice_pdf
+
+logger = logging.getLogger(__name__)
 
 
 
@@ -511,7 +523,7 @@ class FileUploadMixin:
                         material.blocked_countries.set(matched_countries)
 
                     if unmatched_name:
-                        print(f"WARNING: Unrecognized country name(s) for '{product_code}': {', '.join(unmatched_names)}")
+                        print(f"WARNING: Unrecognized country name(s) for '{product_code}': {', '.join(unmatched_name)}")
                 counts['materials'] += 1
 
             except Exception as e:
@@ -689,7 +701,9 @@ class MaterialsAdmin(FileUploadMixin, admin.ModelAdmin):
 
     def save_model(self, request, obj, form, change):
         super().save_model(request, obj, form, change)
-        self.reindex(request)
+        indexed_fields = {'name', 'product_code', 'description', 'category', 'sub_category', 'brand'}
+        if not change or indexed_fields.intersection(form.changed_data):
+            transaction.on_commit(lambda: self.reindex(request))
 
 
 # ── Enquery ───────────────────────────────────────────────────────────────────
@@ -747,7 +761,7 @@ class EnqueryAdmin(admin.ModelAdmin):
 class SoldStockAdmin(admin.ModelAdmin):
     list_display = ['material', 'quantity_sold', 'unit_price', 'total_price']
     # list_filter  = ['sold_date', 'customer_name']
-    search_fields = ['material__name', 'invoice_number', 'customer_name']
+    search_fields = ['material__name', 'invoice__invoice_number', 'invoice__customer_name']
     readonly_fields = ['material', 'quantity_sold', 'unit_price', 'total_price', 'created_at']
 
     def has_add_permission(self, request):
@@ -773,89 +787,97 @@ class InvoiceUploadAdmin(admin.ModelAdmin):
         ] + urls
 
     def upload_sold_invoice(self, request):
-        import pdb;pdb.set_trace()
-        if request.method == 'POST':
-            pdf_file = request.FILES.get('invoice_pdf')
-            if not pdf_file:
-                messages.error(request, 'Please select a PDF invoice.')
-                return redirect('../')
+        if request.method != 'POST':
+            return redirect('../')
+        if not request.user.has_perms(('v1.add_invoiceupload', 'v1.change_materials')):
+            raise PermissionDenied
+        pdf_file = request.FILES.get('invoice_pdf')
+        if not pdf_file:
+            messages.error(request, 'Please select a PDF invoice.')
+            return redirect('../')
 
-            try:
-                parsed = parse_sold_invoice_pdf(pdf_file)
+        try:
+            parsed = parse_sold_invoice_pdf(pdf_file)
+        except Exception:
+            logger.exception("Sales invoice extraction failed")
+            messages.error(request, 'Could not read the invoice details. Check the PDF and try again.')
+            return redirect('../')
 
-                if not parsed['items']:
-                    messages.error(request, 'No line items found in PDF.')
-                    return redirect('../')
+        items = parsed['items']
+        codes = {item['material_code'] for item in items}
+        try:
+            with transaction.atomic():
+                # Lock stock rows before validating and applying the invoice.
+                materials = {}
+                for material in (
+                    Materials.objects.select_for_update()
+                    .filter(zo_material_code__in=codes)
+                    .order_by('pk')
+                ):
+                    if material.zo_material_code in materials:
+                        raise ValueError(f"Multiple materials match code {material.zo_material_code}.")
+                    materials[material.zo_material_code] = material
 
-                success, failed, not_found = [], [], []
-                pdf_file.seek(0)
+                if InvoiceUpload.objects.filter(invoice_number=parsed['invoice_number']).exists():
+                    raise ValueError("This invoice number has already been processed.")
 
-                for item in parsed['items']:
-                    material_code = item['material_code']
-                    quantity     = item['quantity']
+                for item in items:
+                    code = item['material_code']
+                    if code not in materials:
+                        raise ValueError(f"Material code {code} was not found.")
+                    material = materials[code]
+                    available = material.count or 0
+                    if available < item['quantity']:
+                        raise ValueError(f"Insufficient stock for {code}.")
+                    material.count = available - item['quantity']
 
-                    try:
-                        material = Materials.objects.get(zo_material_code=material_code)
-
-                        if material.count < quantity:
-                            failed.append(f"'{material_code}' — only {material.count} in stock, invoice says {quantity}")
-                            continue
-
-                        SoldStock.objects.create(
-                            material       = material,
-                            invoice = parsed['invoice_number'],
-                            customer_name  = parsed['customer_name'],
-                            quantity_sold  = quantity,
-                            unit_price     = item['unit_price'],
-                            total_price    = item['total_price'],
-                            invoice_file   = pdf_file,
-                            sold_date      = parsed['sold_date'],
-                        )
-
-                        material.count -= quantity
-                        material.save()
-                        success.append(f"{material_code} (qty: {quantity})")
-
-                    except Materials.DoesNotExist:
-                        not_found.append(material_code)
-
-                if success:
-                    messages.success(request, f"✅ Invoice {parsed['invoice_number']} processed! Updated: {', '.join(success)}")
-                if failed:
-                    messages.error(request, f"❌ Stock insufficient: {' | '.join(failed)}")
-                if not_found:
-                    messages.warning(request, f"⚠️ Product codes not found: {', '.join(not_found)}")
-
-            except Exception as e:
-                import traceback
-                traceback.print_exc()
-                messages.error(request, f'Error reading PDF: {str(e)}')
-
+                invoice = InvoiceUpload.objects.create(
+                    user=request.user,
+                    invoice_number=parsed['invoice_number'],
+                    customer_name=parsed['customer_name'],
+                    invoice_date=parsed['invoice_date'],
+                    invoice=pdf_file,
+                )
+                SoldStock.objects.bulk_create([
+                    SoldStock(
+                        invoice=invoice,
+                        material=materials[item['material_code']],
+                        quantity_sold=item['quantity'],
+                        unit_price=item['unit_price'],
+                        total_price=item['total_price'],
+                    )
+                    for item in items
+                ])
+                for material in materials.values():
+                    material.save(update_fields=['count', 'updated_at'])
+        except ValueError as exc:
+            messages.error(request, str(exc))
+        else:
+            messages.success(request, f"Invoice {invoice.invoice_number} processed. Stock updated.")
         return redirect('../')
 
     def upload_stock(self, request):
-        import pdb;pdb.set_trace()
-        """Admin manually increases stock count"""
-        if request.method == 'POST':
-            product_code = request.POST.get('product_code', '').strip()
-            quantity     = request.POST.get('quantity', 0)
-            note         = request.POST.get('note', '')
+        if request.method != 'POST':
+            return redirect('../')
+        if not request.user.has_perm('v1.change_materials'):
+            raise PermissionDenied
+        product_code = request.POST.get('product_code', '').strip()
+        try:
+            quantity = int(request.POST.get('quantity', ''))
+        except ValueError:
+            quantity = 0
+        if not product_code or quantity <= 0:
+            messages.error(request, 'Enter a product code and a positive whole-number quantity.')
+            return redirect('../')
 
-            if not product_code or not quantity:
-                messages.error(request, 'Product code and quantity are required.')
-                return redirect('../')
-
-            try:
-                material = Materials.objects.get(product_code=product_code)
-                material.count += int(quantity)
-                material.save()
-                messages.success(
-                    request,
-                    f"✅ Stock updated! {product_code} — new count: {material.count}"
-                )
-            except Materials.DoesNotExist:
-                messages.error(request, f"Product code '{product_code}' not found.")
-
+        updated = Materials.objects.filter(product_code=product_code).update(
+            count=Coalesce(F('count'), 0) + quantity,
+            updated_at=timezone.now(),
+        )
+        if updated:
+            messages.success(request, f"Added {quantity} units to {product_code}.")
+        else:
+            messages.error(request, f"Product code {product_code} was not found.")
         return redirect('../')
 
     def changelist_view(self, request, extra_context=None):
@@ -886,7 +908,7 @@ class InvoiceUploadAdmin(admin.ModelAdmin):
                         </small>
                     </div>
                     <div style="background:#fff5f5; border:1px solid #f5c6cb; border-radius:4px; padding:12px 16px; margin-bottom:16px; font-size:13px;">
-                        ⚠️ Product codes in PDF must match exactly with product codes in Materials table.
+                        The PDF is sent to Gemini to extract the invoice details. Material codes must match the catalog’s ZO material codes.
                     </div>
                     <button type="submit" style="background:#c0392b; color:white; border:none; padding:10px 24px; border-radius:4px; font-size:14px; cursor:pointer; font-weight:600;">
                         Upload & Process Invoice
