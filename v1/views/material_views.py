@@ -1,5 +1,5 @@
 from django.shortcuts import render
-from v1.models import Materials,SubCategory,Brand,Category
+from v1.models.material_models import Materials,SubCategory,Brand,Category
 from rest_framework import viewsets,status
 from rest_framework.views import APIView
 from rest_framework.response import Response

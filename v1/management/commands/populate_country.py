@@ -1,6 +1,6 @@
 from django.core.management.base import BaseCommand
 import pycountry
-from v1.models import Country
+from v1.models.material_models import Country
 
 class Command(BaseCommand):
     def handle(self,*args,**kwargs):

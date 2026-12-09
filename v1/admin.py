@@ -264,13 +264,15 @@
 
 
 from django.contrib import admin
-from v1.models import Category, Brand, Materials, Enquiry, SubCategory, User,Country
+from v1.models.material_models import Category, Brand, Materials, Enquiry, SubCategory, User,Country
 from django.utils.html import format_html, mark_safe
 from django.shortcuts import redirect
 from django.urls import path
 from django.contrib import messages
 import pandas as pd
 import io
+from v1.rag.ingest import sync_materials_index
+
 
 
 class FileUploadMixin:
@@ -377,6 +379,13 @@ class FileUploadMixin:
                     f"{counts['materials']} materials created."
                     f"{skipped_rows} rows skipped (already exists in database)"
                 )
+
+                messages.success(
+                    request,
+                    f"File saved successfully!"
+                    # ...your existing message text...
+                )
+                self.reindex(request)
 
             except Exception as e:
                 import traceback
@@ -576,6 +585,23 @@ class FileUploadMixin:
         </div>
         """  # ← properly closed
 
+    def reindex(self, request):
+        """Update the AI search index. A Gemini failure never breaks the upload."""
+        try:
+            r = sync_materials_index()
+            messages.success(
+                request,
+                f"Search index updated: {r['embedded']} new/changed, {r['unchanged']} unchanged.",
+            )
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            messages.warning(
+                request,
+                f"Materials were saved, but the AI search index could not be updated ({e}). "
+                f"Run: python manage.py sync_materials_index",
+            )
+
 
 # ── User ──────────────────────────────────────────────────────────────────────
 @admin.register(User)
@@ -655,6 +681,10 @@ class MaterialsAdmin(FileUploadMixin, admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return True
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        self.reindex(request)
 
 
 # ── Enquery ───────────────────────────────────────────────────────────────────

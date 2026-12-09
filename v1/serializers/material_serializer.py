@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from v1.models import Materials,Brand,SubCategory,Category,Enquiry,Country
+from v1.models.material_models import Materials,Brand,SubCategory,Category,Enquiry,Country
 
 
 class CountrySerializer(serializers.ModelSerializer):
