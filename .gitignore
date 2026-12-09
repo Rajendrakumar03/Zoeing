@@ -8,6 +8,9 @@ __pycache__/
 dist/
 build/
 
+configs.*
+
+
 # Virtual environment
 env/
 venv/
@@ -22,7 +25,6 @@ media/
 
 # Environment variables — NEVER push this
 .env
-configs.py      ← add this since you have db passwords here
 
 # IDE
 .vscode/
@@ -31,3 +33,4 @@ configs.py      ← add this since you have db passwords here
 # OS
 .DS_Store
 Thumbs.db
+data/
