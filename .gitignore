@@ -22,7 +22,6 @@ media/
 
 # Environment variables — NEVER push this
 .env
-configs.py      ← add this since you have db passwords here
 
 # IDE
 .vscode/
